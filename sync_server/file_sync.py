@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-文件增量同步脚本 - 使用 Windows 原生 SSH + scp
+文件同步脚本 - 使用 Windows 原生 SSH + scp
 功能:
 1. 同步 downloads 和 images 目录
 2. 增量同步，只传输远程不存在的新文件
-3. 支持干跑模式预览
+3. 可选镜像删除：删除服务器上本地已不存在的文件（--delete）
+4. 支持干跑模式预览
 
 SSH 方案：
   使用 Windows 原生 SSH（与 incremental_sync.py 一致），
@@ -15,6 +16,7 @@ SSH 方案：
 import os
 import sys
 import json
+import shlex
 import argparse
 import shutil
 import subprocess
@@ -48,7 +50,9 @@ DEFAULT_CONFIG = {
     "ssh_key_path": None,
     "file_sync": {
         "enabled": True,
-        "directories": ["downloads", "images"]
+        "directories": ["downloads", "images"],
+        "mirror_delete": False,
+        "delete_batch_size": 100
     }
 }
 
@@ -90,6 +94,8 @@ class FileSyncManager:
         # 文件同步配置
         file_sync_config = config.get("file_sync", {})
         self.sync_dirs = file_sync_config.get("directories", ["downloads", "images"])
+        self.mirror_delete = file_sync_config.get("mirror_delete", False)
+        self.delete_batch_size = max(1, int(file_sync_config.get("delete_batch_size", 100)))
         
         # 查找 SSH 路径
         self.ssh_exe = find_windows_ssh()
@@ -100,6 +106,7 @@ class FileSyncManager:
         self.stats = {
             "directories_synced": 0,
             "total_files": 0,
+            "deleted_files": 0,
             "total_size": 0,
             "errors": []
         }
@@ -156,15 +163,53 @@ class FileSyncManager:
         
         return remote_rel_files
     
+    def _delete_remote_files(self, rel_paths, remote_dir: str, dry_run: bool = False) -> int:
+        """删除服务器上本地已不存在的文件（仅限定在 remote_dir 内）
+        
+        路径使用 shlex.quote 转义，避免空格/引号/特殊字符问题；
+        rm -f -- 的 -- 防止以 - 开头的文件被误当作参数。
+        """
+        paths = sorted(rel_paths)
+        if not paths:
+            return 0
+        
+        if dry_run:
+            for rel in paths:
+                logger.info(f"  [干跑] 将删除: {rel}")
+            return 0
+        
+        deleted = 0
+        for i in range(0, len(paths), self.delete_batch_size):
+            chunk = paths[i:i + self.delete_batch_size]
+            quoted = " ".join(shlex.quote(remote_dir + rel) for rel in chunk)
+            result = self._ssh_exec(f"rm -f -- {quoted}")
+            if result.returncode != 0:
+                logger.warning(f"删除失败: {result.stderr}")
+                self.stats["errors"].append(f"{remote_dir}: 删除失败 {len(chunk)} 个文件")
+            else:
+                deleted += len(chunk)
+                for rel in chunk:
+                    logger.info(f"删除: {rel}")
+        
+        return deleted
+    
+    def _clean_empty_remote_dirs(self, remote_dir: str):
+        """清理删除后遗留的空子目录，保留 remote_dir 本身"""
+        cmd = f"find {shlex.quote(remote_dir)} -mindepth 1 -depth -type d -empty -delete"
+        result = self._ssh_exec(cmd)
+        if result.returncode != 0:
+            logger.warning(f"清理空目录失败: {result.stderr}")
+    
     def sync_directory(self, group_id: str, directory: str, dry_run: bool = False) -> bool:
-        """增量 scp 同步：只传输本地有但远程没有的文件
+        """增量 scp 同步 + 可选镜像删除
         
         步骤：
         1. SSH 获取远程文件列表
         2. 获取本地文件列表
-        3. 对比找出新增文件
-        4. SSH 创建远程目录结构
-        5. scp 逐个上传新增文件
+        3. 对比找出新增文件；开启 mirror_delete 时找出远程多余文件
+        4. 干跑预览；无变更则跳过
+        5. SSH 创建远程目录结构，scp 逐个上传新增文件
+        6. 删除远程多余文件并清理空目录
         """
         
         local_path = self.local_base / group_id / directory
@@ -191,8 +236,12 @@ class FileSyncManager:
         
         # 3. 找出需要上传的文件（远程不存在该相对路径）
         files_to_upload = [f for rel, f in local_files.items() if rel not in remote_rel_files]
+        # 镜像删除：远程有但本地已不存在的文件
+        files_to_delete = (remote_rel_files - set(local_files.keys())) if self.mirror_delete else set()
         
         logger.info(f"需要上传 {len(files_to_upload)} 个新文件")
+        if self.mirror_delete:
+            logger.info(f"需要删除 {len(files_to_delete)} 个远程多余文件")
         
         if dry_run:
             if files_to_upload:
@@ -200,62 +249,74 @@ class FileSyncManager:
                     logger.info(f"  [干跑] 将上传: {f.relative_to(local_path)}")
             else:
                 logger.info("  [干跑] 无新增文件需要上传")
+            self._delete_remote_files(files_to_delete, remote_dir, dry_run=True)
             return True
         
-        if not files_to_upload:
-            logger.info("无新增文件，跳过上传")
+        if not files_to_upload and not files_to_delete:
+            logger.info("无新增文件，无需删除，跳过")
             logger.info(f"✅ 同步完成: {group_id}/{directory}")
             self.stats["directories_synced"] += 1
             return True
         
-        # 4. SSH 创建远程目录结构（包含子目录）
-        subdirs = set()
-        for rel in local_files:
-            if "/" in rel:
-                subdir = rel.rsplit("/", 1)[0]
-                subdirs.add(subdir)
-        
-        # 需要创建的远程目录
-        dirs_to_create = [remote_dir]
-        for subdir in subdirs:
-            dirs_to_create.append(f"{remote_dir}{subdir}/")
-        
-        mkdir_cmd = "mkdir -p " + " ".join(f"'{d}'" for d in dirs_to_create)
-        result = self._ssh_exec(mkdir_cmd)
-        if result.returncode != 0:
-            logger.error(f"创建远程目录失败: {result.stderr}")
-            self.stats["errors"].append(f"{group_id}/{directory}: 创建目录失败")
-            return False
-        
-        # 5. 逐个上传新文件
         uploaded = 0
-        for f in files_to_upload:
-            rel_str = str(f.relative_to(local_path)).replace("\\", "/")
+        upload_ok = True
+        if files_to_upload:
+            # 4. SSH 创建远程目录结构（包含子目录）
+            subdirs = set()
+            for rel in local_files:
+                if "/" in rel:
+                    subdir = rel.rsplit("/", 1)[0]
+                    subdirs.add(subdir)
             
-            # 确定远程目标路径
-            if "/" in rel_str:
-                target_dir = f"{remote_dir}{rel_str.rsplit('/', 1)[0]}/"
-            else:
-                target_dir = remote_dir
+            # 需要创建的远程目录
+            dirs_to_create = [remote_dir]
+            for subdir in subdirs:
+                dirs_to_create.append(f"{remote_dir}{subdir}/")
             
-            logger.info(f"上传: {rel_str}")
-            result = self._scp_file(str(f), target_dir)
-            
+            mkdir_cmd = "mkdir -p " + " ".join(f"'{d}'" for d in dirs_to_create)
+            result = self._ssh_exec(mkdir_cmd)
             if result.returncode != 0:
-                logger.warning(f"上传失败: {rel_str} - {result.stderr}")
-            else:
-                uploaded += 1
+                logger.error(f"创建远程目录失败: {result.stderr}")
+                self.stats["errors"].append(f"{group_id}/{directory}: 创建目录失败")
+                return False
+            
+            # 5. 逐个上传新文件
+            for f in files_to_upload:
+                rel_str = str(f.relative_to(local_path)).replace("\\", "/")
+                
+                # 确定远程目标路径
+                if "/" in rel_str:
+                    target_dir = f"{remote_dir}{rel_str.rsplit('/', 1)[0]}/"
+                else:
+                    target_dir = remote_dir
+                
+                logger.info(f"上传: {rel_str}")
+                result = self._scp_file(str(f), target_dir)
+                
+                if result.returncode != 0:
+                    logger.warning(f"上传失败: {rel_str} - {result.stderr}")
+                else:
+                    uploaded += 1
+            
+            logger.info(f"成功上传 {uploaded}/{len(files_to_upload)} 个文件")
+            self.stats["total_files"] += uploaded
+            upload_ok = (uploaded == len(files_to_upload))
+            if not upload_ok:
+                self.stats["errors"].append(f"{group_id}/{directory}: {len(files_to_upload)-uploaded} 个文件上传失败")
         
-        logger.info(f"成功上传 {uploaded}/{len(files_to_upload)} 个文件")
-        self.stats["total_files"] += uploaded
+        delete_ok = True
+        if files_to_delete:
+            deleted = self._delete_remote_files(files_to_delete, remote_dir)
+            self.stats["deleted_files"] += deleted
+            delete_ok = (deleted == len(files_to_delete))
+            if delete_ok:
+                self._clean_empty_remote_dirs(remote_dir)
         
-        if uploaded == len(files_to_upload):
+        if upload_ok and delete_ok:
             logger.info(f"✅ 同步完成: {group_id}/{directory}")
             self.stats["directories_synced"] += 1
             return True
-        else:
-            self.stats["errors"].append(f"{group_id}/{directory}: {len(files_to_upload)-uploaded} 个文件上传失败")
-            return False
+        return False
     
     def sync_group(self, group_id: str, dry_run: bool = False):
         """同步单个群组的文件目录"""
@@ -291,6 +352,7 @@ class FileSyncManager:
         logger.info("=" * 60)
         logger.info(f"目录同步: {self.stats['directories_synced']} 个")
         logger.info(f"文件上传: {self.stats['total_files']} 个")
+        logger.info(f"远程删除: {self.stats['deleted_files']} 个")
         
         if self.stats["errors"]:
             logger.error(f"错误数量: {len(self.stats['errors'])}")
@@ -313,6 +375,10 @@ def main():
   # 干跑测试（只预览，不实际传输）
   python file_sync.py --dry-run
   
+  # 镜像同步：本地删除的文件，服务器也删除（先预览再执行）
+  python file_sync.py --delete --dry-run
+  python file_sync.py --delete
+  
   # 同步指定目录
   python file_sync.py --group-id 15555548452182 --directory downloads
         """
@@ -325,6 +391,8 @@ def main():
                         help="指定要同步的目录")
     parser.add_argument("--dry-run", action="store_true",
                         help="干跑模式（只预览，不实际传输）")
+    parser.add_argument("--delete", action="store_true",
+                        help="镜像删除：删除服务器上本地已不存在的文件（先用 --dry-run 预览）")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="详细输出")
     
@@ -348,6 +416,10 @@ def main():
     if not config.get("file_sync", {}).get("enabled", True):
         logger.warning("文件同步未启用")
         return
+    
+    if args.delete:
+        config.setdefault("file_sync", {})["mirror_delete"] = True
+        logger.info("已开启镜像删除：服务器上本地不存在的文件将被删除")
     
     sync_manager = FileSyncManager(config)
     

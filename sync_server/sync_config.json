@@ -21,6 +21,8 @@
       "downloads",
       "images"
     ],
+    "mirror_delete": false,
+    "delete_batch_size": 100,
     "rsync_path": "rsync",
     "rsync_options": "-rltvz --progress --no-perms --no-owner --no-group"
   }
