@@ -223,7 +223,7 @@ class IncrementalSyncManager:
     def _build_ssh_args(self) -> list:
         """构建 SSH 公共参数（使用 Windows 原生 SSH）"""
         ssh_key = self.config.get("ssh_key_path", "")
-        args = ["-p", str(self.config["server_port"])]
+        args = ["-p", str(self.config["server_port"]), "-o", "BatchMode=yes"]
         if ssh_key:
             args.extend(["-i", ssh_key])
         return args
@@ -231,7 +231,7 @@ class IncrementalSyncManager:
     def _build_scp_args(self) -> list:
         """构建 SCP 公共参数（注意 SCP 用 -P 大写指定端口）"""
         ssh_key = self.config.get("ssh_key_path", "")
-        args = ["-P", str(self.config["server_port"])]
+        args = ["-P", str(self.config["server_port"]), "-o", "BatchMode=yes"]
         if ssh_key:
             args.extend(["-i", ssh_key])
         return args

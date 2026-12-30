@@ -1590,7 +1590,7 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                             <ImageGallery
                               images={topicDetail.question.images}
                               size="small"
-                              groupId={groupId}
+                              groupId={groupId.toString()}
                             />
                           </div>
                         )}
@@ -1618,7 +1618,7 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                             <ImageGallery
                               images={topicDetail.answer.images}
                               size="small"
-                              groupId={groupId}
+                              groupId={groupId.toString()}
                             />
                           </div>
                         )}
